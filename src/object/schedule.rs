@@ -13,8 +13,8 @@
 //! [`value_at`](Schedule::value_at) and the `schedule` module for that.
 
 use crate::object::{
-    within_capacity, BacnetObject, ObjectError, ObjectIdentifier, ObjectType, PropertyIdentifier,
-    PropertyValue, Reliability, Result,
+    expect_string, within_capacity, BacnetObject, ObjectError, ObjectIdentifier, ObjectType,
+    PropertyIdentifier, PropertyValue, Reliability, Result,
 };
 use crate::property::{
     DailyScheduleValue, DateRangeValue, ObjectPropertyReference, SpecialEventPeriod,
@@ -233,13 +233,6 @@ fn value_at_time(values: &[TimeValueValue], time: (u8, u8, u8, u8)) -> Option<Pr
         .filter(|entry| entry.time <= time)
         .max_by_key(|entry| entry.time)
         .map(|entry| (*entry.value).clone())
-}
-
-fn expect_string(value: PropertyValue) -> Result<String> {
-    match value {
-        PropertyValue::CharacterString(text) => Ok(text),
-        _ => Err(ObjectError::InvalidPropertyType),
-    }
 }
 
 impl BacnetObject for Schedule {

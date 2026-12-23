@@ -314,8 +314,8 @@ impl ObjectDatabase {
     }
 
     /// Give an object a proprietary property, one its vendor defines beyond
-    /// what the object's type does. Read-only over BACnet, as vendor
-    /// configuration usually is, and listed in Property_List.
+    /// what the object's type does. Listed in Property_List, and taking a
+    /// write of the datatype it holds.
     pub fn set_proprietary_property(
         &self,
         identifier: ObjectIdentifier,
@@ -401,6 +401,19 @@ impl ObjectDatabase {
         value: PropertyValue,
         priority: Option<u8>,
     ) -> Result<()> {
+        if let Some(held) = self
+            .proprietary
+            .write()
+            .unwrap()
+            .get_mut(&identifier)
+            .and_then(|properties| properties.get_mut(&u32::from(property)))
+        {
+            if core::mem::discriminant(held) != core::mem::discriminant(&value) {
+                return Err(ObjectError::InvalidPropertyType);
+            }
+            *held = value;
+            return Ok(());
+        }
         let requested_name = requested_object_name(property, &value);
         self.update_object(identifier, property, requested_name, move |object| {
             object.set_property_with_priority(property, value, priority)

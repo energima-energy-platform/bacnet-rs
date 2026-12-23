@@ -30,6 +30,7 @@ pub struct ObjectService {
     subscriptions: crate::cov::CovSubscriptions,
     transactions: super::Transactions,
     acknowledgements: Arc<std::sync::Mutex<Vec<crate::event::Acknowledgement>>>,
+    read_only: Arc<std::sync::RwLock<Vec<PropertyIdentifier>>>,
 }
 
 /// Decode the value carried by a WriteProperty request.
@@ -72,6 +73,20 @@ impl ObjectService {
             addresses: super::AddressCache::new(),
             subscriptions: crate::cov::CovSubscriptions::new(),
             acknowledgements: Arc::default(),
+            read_only: Arc::default(),
+        }
+    }
+
+    /// Refuse clients' writes to these properties, on every object, with
+    /// WRITE_ACCESS_DENIED. The device itself can still set them.
+    pub fn set_read_only(&self, properties: Vec<PropertyIdentifier>) {
+        *self.read_only.write().unwrap() = properties;
+    }
+
+    fn check_writable(&self, property: PropertyIdentifier) -> Result<(), ObjectError> {
+        match self.read_only.read().unwrap().contains(&property) {
+            true => Err(ObjectError::WriteAccessDenied),
+            false => Ok(()),
         }
     }
 
@@ -504,6 +519,7 @@ impl ObjectService {
         source: Option<SocketAddr>,
     ) -> Result<(), ObjectError> {
         let property: PropertyIdentifier = request.property_identifier.into();
+        self.check_writable(property)?;
         let value = match request.property_array_index {
             Some(index) => self.write_element(request, property, index)?,
             None => decode_written_value(property, &request.property_value)?,
@@ -700,6 +716,7 @@ impl ObjectService {
         if request.property_array_index.is_some() {
             return Err(ObjectError::PropertyIsNotArray);
         }
+        self.check_writable(request.property_identifier)?;
         self.database.modify_property(
             request.object_identifier,
             request.property_identifier,
@@ -1234,6 +1251,23 @@ mod proprietary_tests {
             .results
             .iter()
             .any(|result| result.property_identifier == vendor()));
+    }
+
+    #[test]
+    fn a_proprietary_property_takes_only_the_datatype_it_holds() {
+        let database = ObjectDatabase::new(Device::new(1234, "D".to_string()));
+        let device = database.get_device_id();
+        database
+            .set_proprietary_property(device, vendor(), PropertyValue::Real(1.5))
+            .unwrap();
+        let write = |value| database.set_property_with_priority(device, vendor(), value, None);
+
+        assert!(write(PropertyValue::Unsigned(2)).is_err());
+        write(PropertyValue::Real(2.5)).unwrap();
+        assert_eq!(
+            database.get_property(device, vendor()).unwrap(),
+            PropertyValue::Real(2.5)
+        );
     }
 
     #[test]
@@ -1922,5 +1956,256 @@ mod cov_subscription_tests {
         assert!(SubscribeCovRequest::decode(&encoded)
             .expect("decode")
             .is_cancellation());
+    }
+}
+
+#[cfg(test)]
+mod writable_tests {
+    use super::*;
+    use crate::object::{
+        AnalogInput, AnalogOutput, AnalogValue, BacnetObject, BinaryInput, BinaryOutput, BinaryPV,
+        BinaryValue, Calendar, Device, MultiStateInput, MultiStateOutput, MultiStateValue,
+        NotificationClass, Schedule,
+    };
+    use crate::property::encode_property_value;
+
+    fn write(
+        service: &ObjectService,
+        object: ObjectIdentifier,
+        property: PropertyIdentifier,
+        value: &PropertyValue,
+    ) -> Result<(), ObjectError> {
+        let values = match value {
+            PropertyValue::Array(values) | PropertyValue::List(values) => values.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let mut encoded = Vec::new();
+        for value in values {
+            encode_property_value(value, &mut encoded).unwrap();
+        }
+        service.write_property(
+            &WritePropertyRequest::new(object, property.into(), encoded),
+            None,
+        )
+    }
+
+    /// Calculated by the object, or what the object is.
+    const NEVER: &[PropertyIdentifier] = &[
+        PropertyIdentifier::ObjectIdentifier,
+        PropertyIdentifier::ObjectType,
+        PropertyIdentifier::StatusFlags,
+        PropertyIdentifier::EventState,
+        PropertyIdentifier::PriorityArray,
+        PropertyIdentifier::AckedTransitions,
+        PropertyIdentifier::EventTimeStamps,
+    ];
+
+    /// What an object reports, it takes back, whatever the type.
+    #[test]
+    fn every_property_can_be_written_with_what_it_reads_as() {
+        let input = AnalogInput::new(1, "AI".into()).with_out_of_range_reporting(
+            1,
+            Some(1.0),
+            Some(9.0),
+            0.5,
+        );
+        let objects: Vec<Box<dyn BacnetObject>> = vec![
+            Box::new(input),
+            Box::new(AnalogOutput::new(1, "AO".into())),
+            Box::new(AnalogValue::new(1, "AV".into())),
+            Box::new(
+                BinaryInput::new(1, "BI".into()).with_intrinsic_reporting(1, BinaryPV::Active),
+            ),
+            Box::new(BinaryOutput::new(1, "BO".into())),
+            Box::new(BinaryValue::new(1, "BV".into())),
+            Box::new(MultiStateInput::new(1, "MSI".into(), 3)),
+            Box::new(MultiStateOutput::new(1, "MSO".into(), 3)),
+            Box::new(
+                MultiStateValue::new(1, "MSV".into(), 3).with_intrinsic_reporting(1, vec![2, 3]),
+            ),
+            Box::new(NotificationClass::new(1, "NC".into())),
+            Box::new(Schedule::new(1, "SCH".into())),
+            Box::new(Calendar::new(1, "CAL".into())),
+        ];
+        let database = Arc::new(ObjectDatabase::new(Device::new(1, "D".into())));
+        for object in objects {
+            database.add_object(object).unwrap();
+        }
+        let service = ObjectService::new(Arc::clone(&database));
+
+        let mut refused = Vec::new();
+        for object in database.get_all_objects() {
+            if object.object_type == ObjectType::Device {
+                continue;
+            }
+            for property in database.property_list(object).unwrap() {
+                let value = database.get_property(object, property).unwrap();
+                let calculated = NEVER.contains(&property)
+                    || matches!(
+                        (object.object_type, property),
+                        // Its own instance number.
+                        (
+                            ObjectType::NotificationClass,
+                            PropertyIdentifier::NotificationClass
+                        ) | (
+                            ObjectType::AnalogInput
+                                | ObjectType::BinaryInput
+                                | ObjectType::MultiStateInput
+                                | ObjectType::Schedule
+                                | ObjectType::Calendar,
+                            PropertyIdentifier::PresentValue
+                        )
+                    );
+                let writable = database
+                    .with_object(object, |object| object.is_property_writable(property))
+                    .unwrap();
+                let taken = write(&service, object, property, &value).is_ok();
+                if taken == calculated || writable == calculated {
+                    refused.push((object, property, writable, taken));
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
+
+    fn multistate() -> (Arc<ObjectDatabase>, ObjectService, ObjectIdentifier) {
+        let database = Arc::new(ObjectDatabase::new(Device::new(1, "D".into())));
+        database
+            .add_object(Box::new(MultiStateValue::new(1, "Mode".into(), 3)))
+            .unwrap();
+        let service = ObjectService::new(Arc::clone(&database));
+        (
+            database,
+            service,
+            ObjectIdentifier::new(ObjectType::MultiStateValue, 1),
+        )
+    }
+
+    #[test]
+    fn the_states_and_their_texts_change_number_together() {
+        use PropertyIdentifier as P;
+        let (database, service, mode) = multistate();
+        let texts = |texts: &[&str]| {
+            PropertyValue::Array(
+                texts
+                    .iter()
+                    .map(|text| PropertyValue::CharacterString(text.to_string()))
+                    .collect(),
+            )
+        };
+
+        write(&service, mode, P::StateText, &texts(&["Off", "On"])).unwrap();
+        assert_eq!(
+            database.get_property(mode, P::NumberOfStates).unwrap(),
+            PropertyValue::Unsigned(2)
+        );
+        write(
+            &service,
+            mode,
+            P::NumberOfStates,
+            &PropertyValue::Unsigned(3),
+        )
+        .unwrap();
+        assert_eq!(
+            database.get_property(mode, P::StateText).unwrap(),
+            texts(&["Off", "On", "State 3"])
+        );
+
+        // State 3 is in use, so it stays.
+        write(&service, mode, P::PresentValue, &PropertyValue::Unsigned(3)).unwrap();
+        assert!(write(
+            &service,
+            mode,
+            P::NumberOfStates,
+            &PropertyValue::Unsigned(2)
+        )
+        .is_err());
+        assert!(write(&service, mode, P::StateText, &texts(&["Off"])).is_err());
+        assert!(matches!(
+            write(
+                &service,
+                mode,
+                P::NumberOfStates,
+                &PropertyValue::Unsigned(u64::MAX)
+            ),
+            Err(ObjectError::NoSpaceToWriteProperty)
+        ));
+    }
+
+    #[test]
+    fn a_new_relinquish_default_shows_only_while_nothing_is_commanded() {
+        use PropertyIdentifier as P;
+        let (database, service, mode) = multistate();
+        let present = || database.get_property(mode, P::PresentValue).unwrap();
+
+        write(
+            &service,
+            mode,
+            P::RelinquishDefault,
+            &PropertyValue::Unsigned(2),
+        )
+        .unwrap();
+        assert_eq!(present(), PropertyValue::Unsigned(2));
+        write(&service, mode, P::PresentValue, &PropertyValue::Unsigned(3)).unwrap();
+        write(
+            &service,
+            mode,
+            P::RelinquishDefault,
+            &PropertyValue::Unsigned(1),
+        )
+        .unwrap();
+        assert_eq!(present(), PropertyValue::Unsigned(3));
+        assert!(write(
+            &service,
+            mode,
+            P::RelinquishDefault,
+            &PropertyValue::Unsigned(4)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_disabled_limit_does_not_alarm() {
+        use PropertyIdentifier as P;
+        let mut value =
+            AnalogValue::new(1, "AV".into()).with_out_of_range_reporting(1, None, Some(5.0), 0.0);
+        value.present_value = 9.0;
+        let state = |value: &AnalogValue| value.evaluate_alarm().unwrap().desired_state;
+        assert_eq!(state(&value), crate::object::EventState::HighLimit);
+
+        let bits = |low, high| PropertyValue::BitString(vec![low, high]);
+        assert!(value
+            .set_property(P::LimitEnable, bits(true, true))
+            .is_err());
+        value
+            .set_property(P::LimitEnable, bits(false, false))
+            .unwrap();
+        assert_eq!(
+            value.get_property(P::LimitEnable).unwrap(),
+            bits(false, false)
+        );
+        assert_eq!(state(&value), crate::object::EventState::Normal);
+    }
+
+    #[test]
+    fn a_read_only_property_is_refused_to_clients_but_not_to_the_device() {
+        use PropertyIdentifier as P;
+        let (database, service, mode) = multistate();
+        service.set_read_only(vec![P::Description]);
+        let text = PropertyValue::CharacterString("x".into());
+
+        assert!(matches!(
+            write(&service, mode, P::Description, &text),
+            Err(ObjectError::WriteAccessDenied)
+        ));
+        database.set_property(mode, P::Description, text).unwrap();
+        service.set_read_only(Vec::new());
+        write(
+            &service,
+            mode,
+            P::Description,
+            &PropertyValue::CharacterString("y".into()),
+        )
+        .unwrap();
     }
 }

@@ -7,19 +7,36 @@ use crate::object::{
     common_get, common_set, effective_priority,
     engineering_units::EngineeringUnits,
     event_state::EventState,
+    expect_string,
     intrinsic::{
         intrinsic_get, intrinsic_property_list, intrinsic_set, status_flags_bits, AlarmEvaluation,
         AlarmTrigger, IntrinsicReporting,
     },
     override_permits_write,
     reliability::Reliability,
-    write_priority_slot, BacnetObject, CommonView, CommonWritable, CommonWrite, LocalOverride,
-    ObjectError, ObjectIdentifier, ObjectType, OptionalProperties, PropertyIdentifier,
-    PropertyValue, Result,
+    relinquished, write_priority_slot, BacnetObject, CommonView, CommonWritable, CommonWrite,
+    LocalOverride, ObjectError, ObjectIdentifier, ObjectType, OptionalProperties,
+    PropertyIdentifier, PropertyValue, Result,
 };
 
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, vec, vec::Vec};
+
+/// Which of an analog object's limits its event algorithm looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitEnable {
+    pub low: bool,
+    pub high: bool,
+}
+
+impl Default for LimitEnable {
+    fn default() -> Self {
+        Self {
+            low: true,
+            high: true,
+        }
+    }
+}
 
 fn commandable_real(value: PropertyValue) -> Result<Option<f32>> {
     match value {
@@ -38,6 +55,7 @@ fn analog_alarm_get(
     high_limit: Option<f32>,
     low_limit: Option<f32>,
     deadband: f32,
+    limit_enable: LimitEnable,
     alarm: Option<&IntrinsicReporting>,
     property: PropertyIdentifier,
 ) -> Option<Result<PropertyValue>> {
@@ -54,9 +72,10 @@ fn analog_alarm_get(
         },
         PropertyIdentifier::Deadband => PropertyValue::Real(deadband),
         // Limit_Enable is ordered low-limit-enable, high-limit-enable.
-        PropertyIdentifier::LimitEnable => {
-            PropertyValue::BitString(vec![low_limit.is_some(), high_limit.is_some()])
-        }
+        PropertyIdentifier::LimitEnable => PropertyValue::BitString(vec![
+            limit_enable.low && low_limit.is_some(),
+            limit_enable.high && high_limit.is_some(),
+        ]),
         _ => return intrinsic_get(alarm, property),
     };
 
@@ -69,6 +88,7 @@ fn analog_alarm_set(
     high_limit: &mut Option<f32>,
     low_limit: &mut Option<f32>,
     deadband: &mut f32,
+    limit_enable: &mut LimitEnable,
     alarm: Option<&mut IntrinsicReporting>,
     property: PropertyIdentifier,
     value: PropertyValue,
@@ -103,6 +123,21 @@ fn analog_alarm_set(
                 *deadband = band;
                 Ok(())
             }
+            _ => Err(ObjectError::InvalidPropertyType),
+        },
+        PropertyIdentifier::LimitEnable => match value {
+            PropertyValue::BitString(bits) => match bits.as_slice() {
+                &[low, high]
+                    if (!low || low_limit.is_some()) && (!high || high_limit.is_some()) =>
+                {
+                    *limit_enable = LimitEnable { low, high };
+                    Ok(())
+                }
+                [_, _] => Err(ObjectError::InvalidValue(
+                    "cannot enable a limit the object does not have".to_string(),
+                )),
+                _ => Err(ObjectError::InvalidPropertyType),
+            },
             _ => Err(ObjectError::InvalidPropertyType),
         },
         _ => return intrinsic_set(alarm, property, value),
@@ -145,6 +180,7 @@ fn analog_alarm_writable(property: PropertyIdentifier, alarm_configured: bool) -
             PropertyIdentifier::HighLimit
                 | PropertyIdentifier::LowLimit
                 | PropertyIdentifier::Deadband
+                | PropertyIdentifier::LimitEnable
                 | PropertyIdentifier::NotificationClass
                 | PropertyIdentifier::TimeDelay
                 | PropertyIdentifier::TimeDelayNormal
@@ -260,6 +296,7 @@ struct AnalogView<'a> {
     high_limit: Option<f32>,
     low_limit: Option<f32>,
     deadband: f32,
+    limit_enable: LimitEnable,
     cov_increment: Option<f32>,
     alarm: Option<&'a IntrinsicReporting>,
     optional: OptionalProperties,
@@ -308,6 +345,7 @@ fn shared_get(view: AnalogView<'_>, property: PropertyIdentifier) -> Option<Resu
                 view.high_limit,
                 view.low_limit,
                 view.deadband,
+                view.limit_enable,
                 view.alarm,
                 property,
             )
@@ -323,9 +361,11 @@ struct AnalogWritable<'a> {
     description: &'a mut String,
     reliability: &'a mut Reliability,
     out_of_service: &'a mut bool,
+    units: &'a mut EngineeringUnits,
     high_limit: &'a mut Option<f32>,
     low_limit: &'a mut Option<f32>,
     deadband: &'a mut f32,
+    limit_enable: &'a mut LimitEnable,
     cov_increment: &'a mut Option<f32>,
     alarm: Option<&'a mut IntrinsicReporting>,
     optional: OptionalProperties,
@@ -343,9 +383,11 @@ fn shared_set(
         description,
         reliability,
         out_of_service,
+        units,
         high_limit,
         low_limit,
         deadband,
+        limit_enable,
         cov_increment,
         alarm,
         optional,
@@ -384,7 +426,25 @@ fn shared_set(
         });
     }
 
-    analog_alarm_set(high_limit, low_limit, deadband, alarm, property, value)
+    if property == PropertyIdentifier::Units {
+        return Some(match value {
+            PropertyValue::Enumerated(raw) => {
+                *units = EngineeringUnits::from(raw);
+                Ok(())
+            }
+            _ => Err(ObjectError::InvalidPropertyType),
+        });
+    }
+
+    analog_alarm_set(
+        high_limit,
+        low_limit,
+        deadband,
+        limit_enable,
+        alarm,
+        property,
+        value,
+    )
 }
 
 /// Whether a property shared by every analog object type accepts writes.
@@ -394,7 +454,8 @@ fn shared_writable(
     has_cov_increment: bool,
     optional: OptionalProperties,
 ) -> bool {
-    property == PropertyIdentifier::CovIncrement && has_cov_increment
+    property == PropertyIdentifier::Units
+        || property == PropertyIdentifier::CovIncrement && has_cov_increment
         || optional.has(property)
             && matches!(
                 property,
@@ -498,6 +559,7 @@ macro_rules! analog_views {
                 high_limit: self.high_limit,
                 low_limit: self.low_limit,
                 deadband: self.deadband,
+                limit_enable: self.limit_enable,
                 cov_increment: self.cov_increment,
                 alarm: self.alarm.as_ref(),
                 optional: self.optional,
@@ -516,9 +578,11 @@ macro_rules! analog_views {
                 description: &mut self.description,
                 reliability: &mut self.reliability,
                 out_of_service: &mut self.out_of_service,
+                units: &mut self.units,
                 high_limit: &mut self.high_limit,
                 low_limit: &mut self.low_limit,
                 deadband: &mut self.deadband,
+                limit_enable: &mut self.limit_enable,
                 cov_increment: &mut self.cov_increment,
                 alarm: self.alarm.as_mut(),
                 optional: self.optional,
@@ -540,8 +604,8 @@ macro_rules! analog_intrinsic_methods {
         fn evaluate_alarm(&self) -> Option<AlarmEvaluation> {
             evaluate_analog(
                 self.effective_present_value(),
-                self.high_limit,
-                self.low_limit,
+                self.high_limit.filter(|_| self.limit_enable.high),
+                self.low_limit.filter(|_| self.limit_enable.low),
                 self.deadband,
                 self.reliability,
                 self.event_state,
@@ -597,6 +661,8 @@ pub struct AnalogInput {
     pub low_limit: Option<f32>,
     /// Hysteresis applied before returning to normal.
     pub deadband: f32,
+    /// Which limits are looked at; one the object lacks never is.
+    pub limit_enable: LimitEnable,
     /// Intrinsic reporting state; `None` when event detection is not configured.
     pub alarm: Option<IntrinsicReporting>,
     /// Which optional properties the object has.
@@ -647,6 +713,8 @@ pub struct AnalogOutput {
     pub low_limit: Option<f32>,
     /// Hysteresis applied before returning to normal.
     pub deadband: f32,
+    /// Which limits are looked at; one the object lacks never is.
+    pub limit_enable: LimitEnable,
     /// Intrinsic reporting state; `None` when event detection is not configured.
     pub alarm: Option<IntrinsicReporting>,
     /// Which optional properties the object has.
@@ -692,6 +760,8 @@ pub struct AnalogValue {
     pub low_limit: Option<f32>,
     /// Hysteresis applied before returning to normal.
     pub deadband: f32,
+    /// Which limits are looked at; one the object lacks never is.
+    pub limit_enable: LimitEnable,
     /// Intrinsic reporting state; `None` when event detection is not configured.
     pub alarm: Option<IntrinsicReporting>,
     /// Which optional properties the object has.
@@ -723,6 +793,7 @@ impl AnalogInput {
             high_limit: None,
             low_limit: None,
             deadband: 0.0,
+            limit_enable: LimitEnable::default(),
             alarm: None,
             optional: OptionalProperties::default(),
             local_override: None,
@@ -796,6 +867,7 @@ impl AnalogOutput {
             high_limit: None,
             low_limit: None,
             deadband: 0.0,
+            limit_enable: LimitEnable::default(),
             alarm: None,
             optional: OptionalProperties::default(),
             local_override: None,
@@ -862,6 +934,7 @@ impl AnalogValue {
             high_limit: None,
             low_limit: None,
             deadband: 0.0,
+            limit_enable: LimitEnable::default(),
             alarm: None,
             optional: OptionalProperties::default(),
             local_override: None,
@@ -920,12 +993,17 @@ impl BacnetObject for AnalogInput {
         if property == PropertyIdentifier::PresentValue && self.out_of_service {
             return self.take_reading(value);
         }
+        if property == PropertyIdentifier::DeviceType {
+            self.device_type = expect_string(value)?;
+            return Ok(());
+        }
         shared_set(self.writable(), property, value)
             .unwrap_or(Err(ObjectError::PropertyNotWritable))
     }
 
     fn is_property_writable(&self, property: PropertyIdentifier) -> bool {
         (property == PropertyIdentifier::PresentValue && self.out_of_service)
+            || property == PropertyIdentifier::DeviceType
             || shared_writable(
                 property,
                 self.alarm.is_some(),
@@ -973,6 +1051,16 @@ impl BacnetObject for AnalogOutput {
         if property == PropertyIdentifier::PresentValue {
             return self.set_property_with_priority(property, value, None);
         }
+        if property == PropertyIdentifier::DeviceType {
+            self.device_type = expect_string(value)?;
+            return Ok(());
+        }
+        if property == PropertyIdentifier::RelinquishDefault {
+            self.relinquish_default =
+                commandable_real(value)?.ok_or(ObjectError::InvalidPropertyType)?;
+            self.present_value = relinquished(&self.priority_array, self.relinquish_default);
+            return Ok(());
+        }
 
         shared_set(self.writable(), property, value)
             .unwrap_or(Err(ObjectError::PropertyNotWritable))
@@ -993,13 +1081,17 @@ impl BacnetObject for AnalogOutput {
     }
 
     fn is_property_writable(&self, property: PropertyIdentifier) -> bool {
-        property == PropertyIdentifier::PresentValue
-            || shared_writable(
-                property,
-                self.alarm.is_some(),
-                self.cov_increment.is_some(),
-                self.optional,
-            )
+        matches!(
+            property,
+            PropertyIdentifier::PresentValue
+                | PropertyIdentifier::DeviceType
+                | PropertyIdentifier::RelinquishDefault
+        ) || shared_writable(
+            property,
+            self.alarm.is_some(),
+            self.cov_increment.is_some(),
+            self.optional,
+        )
     }
 
     fn property_list(&self) -> Vec<PropertyIdentifier> {
@@ -1030,6 +1122,12 @@ impl BacnetObject for AnalogValue {
         if property == PropertyIdentifier::PresentValue {
             return self.set_property_with_priority(property, value, None);
         }
+        if property == PropertyIdentifier::RelinquishDefault && self.commandable {
+            self.relinquish_default =
+                commandable_real(value)?.ok_or(ObjectError::InvalidPropertyType)?;
+            self.present_value = relinquished(&self.priority_array, self.relinquish_default);
+            return Ok(());
+        }
 
         shared_set(self.writable(), property, value)
             .unwrap_or(Err(ObjectError::PropertyNotWritable))
@@ -1058,6 +1156,7 @@ impl BacnetObject for AnalogValue {
 
     fn is_property_writable(&self, property: PropertyIdentifier) -> bool {
         property == PropertyIdentifier::PresentValue
+            || property == PropertyIdentifier::RelinquishDefault && self.commandable
             || shared_writable(
                 property,
                 self.alarm.is_some(),
