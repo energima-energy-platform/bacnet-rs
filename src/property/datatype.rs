@@ -51,8 +51,8 @@ pub enum Datatype {
     List(Element),
 }
 
-/// The datatype of `property`, or `None` for one whose values are
-/// application-tagged.
+/// The datatype of `property`, or `None` for one holding a single
+/// application-tagged value, or that is not known here.
 ///
 /// Keyed by property alone: no property the stack models changes datatype with
 /// its object type, except Present_Value and its kin, which are application
@@ -76,7 +76,23 @@ pub fn datatype(property: PropertyIdentifier) -> Option<Datatype> {
         P::EffectivePeriod => Single(Element::DateRange),
         P::ValueSource => Single(Element::ValueSource),
         P::ValueSourceArray => Array(Element::ValueSource),
-        P::PriorityArray => Array(Element::Any),
+        P::PriorityArray
+        | P::StateText
+        | P::ActionText
+        | P::Priority
+        | P::ObjectList
+        | P::PropertyList
+        | P::StructuredObjectList
+        | P::SubordinateAnnotations
+        | P::ConfigurationFiles
+        | P::ControlGroups
+        | P::EventMessageTexts
+        | P::EventMessageTextsConfig => Array(Element::Any),
+        P::AlarmValues
+        | P::FaultValues
+        | P::LifeSafetyAlarmValues
+        | P::MaskedAlarmValues
+        | P::AcceptedModes => List(Element::Any),
         _ => return None,
     })
 }

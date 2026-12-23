@@ -6,15 +6,16 @@
 use crate::object::{
     common_get, common_set, effective_priority,
     event_state::EventState,
+    expect_string,
     intrinsic::{
         intrinsic_get, intrinsic_property_list, intrinsic_set, AlarmEvaluation, AlarmTrigger,
         IntrinsicReporting,
     },
     override_permits_write,
     reliability::Reliability,
-    write_priority_slot, BacnetObject, CommonView, CommonWritable, CommonWrite, LocalOverride,
-    ObjectError, ObjectIdentifier, ObjectType, OptionalProperties, PropertyIdentifier,
-    PropertyValue, Result,
+    relinquished, write_priority_slot, BacnetObject, CommonView, CommonWritable, CommonWrite,
+    LocalOverride, ObjectError, ObjectIdentifier, ObjectType, OptionalProperties,
+    PropertyIdentifier, PropertyValue, Result,
 };
 
 #[cfg(not(feature = "std"))]
@@ -103,9 +104,29 @@ struct MultistateWritable<'a> {
     description: &'a mut String,
     out_of_service: &'a mut bool,
     reliability: &'a mut Reliability,
+    number_of_states: &'a mut u32,
+    state_text: &'a mut Vec<String>,
+    /// The highest state in use, which the object cannot do without.
+    highest_state: u32,
     alarm_values: &'a mut Vec<u32>,
     alarm: Option<&'a mut IntrinsicReporting>,
     optional: OptionalProperties,
+}
+
+/// More states than any device has, so a write cannot ask for all the memory.
+const MOST_STATES: u32 = 65_535;
+
+/// Whether an object using `highest` can have `count` states.
+fn states_allowed(count: u32, highest: u32) -> Result<()> {
+    if count > MOST_STATES {
+        return Err(ObjectError::NoSpaceToWriteProperty);
+    }
+    if count < highest.max(1) {
+        return Err(ObjectError::InvalidValue(format!(
+            "state {highest} is in use, so there cannot be {count}"
+        )));
+    }
+    Ok(())
 }
 
 /// Write a property common to every multi-state object type. `None` means the
@@ -120,6 +141,9 @@ fn shared_set(
         description,
         out_of_service,
         reliability,
+        number_of_states,
+        state_text,
+        highest_state,
         alarm_values,
         alarm,
         optional,
@@ -141,7 +165,34 @@ fn shared_set(
     };
 
     let result = match property {
-        PropertyIdentifier::AlarmValues => match value {
+        // The two change size together, as 135 has it.
+        PropertyIdentifier::NumberOfStates => match value {
+            PropertyValue::Unsigned(count) => {
+                let count = u32::try_from(count).unwrap_or(u32::MAX);
+                states_allowed(count, highest_state).map(|()| {
+                    *number_of_states = count;
+                    let named = state_text.len() as u32;
+                    state_text.truncate(count as usize);
+                    state_text.extend((named + 1..=count).map(|state| format!("State {state}")));
+                })
+            }
+            _ => Err(ObjectError::InvalidPropertyType),
+        },
+        PropertyIdentifier::StateText => match value {
+            PropertyValue::Array(texts) | PropertyValue::List(texts) => texts
+                .into_iter()
+                .map(expect_string)
+                .collect::<Result<Vec<String>>>()
+                .and_then(|texts| {
+                    let count = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+                    states_allowed(count, highest_state)?;
+                    *number_of_states = count;
+                    *state_text = texts;
+                    Ok(())
+                }),
+            _ => Err(ObjectError::InvalidPropertyType),
+        },
+        PropertyIdentifier::AlarmValues if alarm.is_some() => match value {
             PropertyValue::List(states) | PropertyValue::Array(states) => states
                 .into_iter()
                 .map(|state| match state {
@@ -202,7 +253,9 @@ fn shared_writable(
         PropertyIdentifier::ObjectName
         | PropertyIdentifier::Description
         | PropertyIdentifier::OutOfService
-        | PropertyIdentifier::Reliability => true,
+        | PropertyIdentifier::Reliability
+        | PropertyIdentifier::NumberOfStates
+        | PropertyIdentifier::StateText => true,
         PropertyIdentifier::AlarmValues
         | PropertyIdentifier::NotificationClass
         | PropertyIdentifier::TimeDelay
@@ -689,12 +742,20 @@ impl BacnetObject for MultiStateInput {
         if property == PropertyIdentifier::PresentValue && self.out_of_service {
             return self.take_reading(value);
         }
+        if property == PropertyIdentifier::DeviceType {
+            self.device_type = expect_string(value)?;
+            return Ok(());
+        }
+        let highest_state = self.present_value;
         shared_set(
             MultistateWritable {
                 object_name: &mut self.object_name,
                 description: &mut self.description,
                 out_of_service: &mut self.out_of_service,
                 reliability: &mut self.reliability,
+                number_of_states: &mut self.number_of_states,
+                state_text: &mut self.state_text,
+                highest_state,
                 alarm_values: &mut self.alarm_values,
                 alarm: self.alarm.as_mut(),
                 optional: self.optional,
@@ -707,6 +768,7 @@ impl BacnetObject for MultiStateInput {
 
     fn is_property_writable(&self, property: PropertyIdentifier) -> bool {
         (property == PropertyIdentifier::PresentValue && self.out_of_service)
+            || property == PropertyIdentifier::DeviceType
             || shared_writable(property, self.alarm.is_some(), self.optional)
     }
 
@@ -759,13 +821,37 @@ impl BacnetObject for MultiStateOutput {
         if property == PropertyIdentifier::PresentValue {
             return self.set_property_with_priority(property, value, None);
         }
-
+        if property == PropertyIdentifier::DeviceType {
+            self.device_type = expect_string(value)?;
+            return Ok(());
+        }
+        if property == PropertyIdentifier::RelinquishDefault {
+            let state = commandable_unsigned(value)?.ok_or(ObjectError::InvalidPropertyType)?;
+            if !(1..=self.number_of_states).contains(&state) {
+                return Err(ObjectError::InvalidValue(format!(
+                    "State must be 1-{}",
+                    self.number_of_states
+                )));
+            }
+            self.relinquish_default = state;
+            self.present_value = relinquished(&self.priority_array, state);
+            return Ok(());
+        }
+        let highest_state = self
+            .priority_array
+            .iter()
+            .flatten()
+            .copied()
+            .fold(self.present_value.max(self.relinquish_default), u32::max);
         shared_set(
             MultistateWritable {
                 object_name: &mut self.object_name,
                 description: &mut self.description,
                 out_of_service: &mut self.out_of_service,
                 reliability: &mut self.reliability,
+                number_of_states: &mut self.number_of_states,
+                state_text: &mut self.state_text,
+                highest_state,
                 alarm_values: &mut self.alarm_values,
                 alarm: self.alarm.as_mut(),
                 optional: self.optional,
@@ -791,8 +877,12 @@ impl BacnetObject for MultiStateOutput {
     }
 
     fn is_property_writable(&self, property: PropertyIdentifier) -> bool {
-        property == PropertyIdentifier::PresentValue
-            || shared_writable(property, self.alarm.is_some(), self.optional)
+        matches!(
+            property,
+            PropertyIdentifier::PresentValue
+                | PropertyIdentifier::DeviceType
+                | PropertyIdentifier::RelinquishDefault
+        ) || shared_writable(property, self.alarm.is_some(), self.optional)
     }
 
     fn property_list(&self) -> Vec<PropertyIdentifier> {
@@ -835,13 +925,33 @@ impl BacnetObject for MultiStateValue {
         if property == PropertyIdentifier::PresentValue {
             return self.set_property_with_priority(property, value, None);
         }
-
+        if property == PropertyIdentifier::RelinquishDefault && self.commandable {
+            let state = commandable_unsigned(value)?.ok_or(ObjectError::InvalidPropertyType)?;
+            if !(1..=self.number_of_states).contains(&state) {
+                return Err(ObjectError::InvalidValue(format!(
+                    "State must be 1-{}",
+                    self.number_of_states
+                )));
+            }
+            self.relinquish_default = state;
+            self.present_value = relinquished(&self.priority_array, state);
+            return Ok(());
+        }
+        let highest_state = self
+            .priority_array
+            .iter()
+            .flatten()
+            .copied()
+            .fold(self.present_value.max(self.relinquish_default), u32::max);
         shared_set(
             MultistateWritable {
                 object_name: &mut self.object_name,
                 description: &mut self.description,
                 out_of_service: &mut self.out_of_service,
                 reliability: &mut self.reliability,
+                number_of_states: &mut self.number_of_states,
+                state_text: &mut self.state_text,
+                highest_state,
                 alarm_values: &mut self.alarm_values,
                 alarm: self.alarm.as_mut(),
                 optional: self.optional,
@@ -881,6 +991,7 @@ impl BacnetObject for MultiStateValue {
 
     fn is_property_writable(&self, property: PropertyIdentifier) -> bool {
         property == PropertyIdentifier::PresentValue
+            || property == PropertyIdentifier::RelinquishDefault && self.commandable
             || shared_writable(property, self.alarm.is_some(), self.optional)
     }
 

@@ -6,15 +6,16 @@
 use crate::object::{
     common_get, common_set, effective_priority,
     event_state::EventState,
+    expect_string,
     intrinsic::{
         intrinsic_get, intrinsic_property_list, intrinsic_set, status_flags_bits, AlarmEvaluation,
         AlarmTrigger, IntrinsicReporting,
     },
     override_permits_write,
     reliability::Reliability,
-    write_priority_slot, BacnetObject, CommonView, CommonWritable, CommonWrite, LocalOverride,
-    ObjectError, ObjectIdentifier, ObjectType, OptionalProperties, PropertyIdentifier,
-    PropertyValue, Result,
+    relinquished, write_priority_slot, BacnetObject, CommonView, CommonWritable, CommonWrite,
+    LocalOverride, ObjectError, ObjectIdentifier, ObjectType, OptionalProperties,
+    PropertyIdentifier, PropertyValue, Result,
 };
 
 #[cfg(not(feature = "std"))]
@@ -253,6 +254,8 @@ struct BinaryWritable<'a> {
     description: &'a mut String,
     reliability: &'a mut Reliability,
     out_of_service: &'a mut bool,
+    inactive_text: &'a mut String,
+    active_text: &'a mut String,
     alarm_value: &'a mut BinaryPV,
     alarm: Option<&'a mut IntrinsicReporting>,
     optional: OptionalProperties,
@@ -270,6 +273,8 @@ fn shared_set(
         description,
         reliability,
         out_of_service,
+        inactive_text,
+        active_text,
         alarm_value,
         alarm,
         optional,
@@ -290,7 +295,12 @@ fn shared_set(
         CommonWrite::Unclaimed(value) => value,
     };
 
-    binary_alarm_set(alarm_value, alarm, property, value)
+    let text = match property {
+        PropertyIdentifier::InactiveText => inactive_text,
+        PropertyIdentifier::ActiveText => active_text,
+        _ => return binary_alarm_set(alarm_value, alarm, property, value),
+    };
+    Some(expect_string(value).map(|new| *text = new))
 }
 
 /// Whether a property shared by every binary object type accepts writes.
@@ -306,6 +316,8 @@ fn shared_writable(
                 | PropertyIdentifier::Description
                 | PropertyIdentifier::OutOfService
                 | PropertyIdentifier::Reliability
+                | PropertyIdentifier::InactiveText
+                | PropertyIdentifier::ActiveText
         )
         || binary_alarm_writable(property, alarm_configured)
 }
@@ -390,6 +402,8 @@ macro_rules! binary_views {
                 description: &mut self.description,
                 reliability: &mut self.reliability,
                 out_of_service: &mut self.out_of_service,
+                inactive_text: &mut self.inactive_text,
+                active_text: &mut self.active_text,
                 alarm_value: &mut self.alarm_value,
                 alarm: self.alarm.as_mut(),
                 optional: self.optional,
@@ -804,6 +818,14 @@ macro_rules! commandable_binary_object {
                 if property == PropertyIdentifier::PresentValue {
                     return self.set_property_with_priority(property, value, None);
                 }
+                let commandable: fn(&Self) -> bool = $commandable;
+                if property == PropertyIdentifier::RelinquishDefault && commandable(self) {
+                    self.relinquish_default =
+                        commandable_binary(value)?.ok_or(ObjectError::InvalidPropertyType)?;
+                    self.present_value =
+                        relinquished(&self.priority_array, self.relinquish_default);
+                    return Ok(());
+                }
 
                 shared_set(self.writable(), property, value)
                     .unwrap_or(Err(ObjectError::PropertyNotWritable))
@@ -832,7 +854,9 @@ macro_rules! commandable_binary_object {
             }
 
             fn is_property_writable(&self, property: PropertyIdentifier) -> bool {
+                let commandable: fn(&Self) -> bool = $commandable;
                 property == PropertyIdentifier::PresentValue
+                    || property == PropertyIdentifier::RelinquishDefault && commandable(self)
                     || shared_writable(property, self.alarm.is_some(), self.optional)
             }
 

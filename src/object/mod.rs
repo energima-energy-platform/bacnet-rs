@@ -359,6 +359,24 @@ pub(crate) fn within_capacity(length: usize, capacity: Option<usize>) -> Result<
     }
 }
 
+pub(crate) fn expect_string(value: PropertyValue) -> Result<String> {
+    match value {
+        PropertyValue::CharacterString(text) => Ok(text),
+        _ => Err(ObjectError::InvalidPropertyType),
+    }
+}
+
+/// Present_Value once Relinquish_Default is `default`, which only shows while
+/// nothing is commanded.
+pub(crate) fn relinquished<T: Copy>(priority_array: &[Option<T>; 16], default: T) -> T {
+    priority_array
+        .iter()
+        .flatten()
+        .next()
+        .copied()
+        .unwrap_or(default)
+}
+
 pub(crate) fn write_priority_slot<T: Copy>(
     priority_array: &mut [Option<T>; 16],
     priority: u8,
@@ -372,12 +390,7 @@ pub(crate) fn write_priority_slot<T: Copy>(
     }
 
     priority_array[usize::from(priority - 1)] = value;
-    Ok(priority_array
-        .iter()
-        .flatten()
-        .next()
-        .copied()
-        .unwrap_or(relinquish_default))
+    Ok(relinquished(priority_array, relinquish_default))
 }
 
 /// The priority level currently supplying an object's present value, counting
@@ -843,17 +856,46 @@ impl BacnetObject for Device {
                     Err(ObjectError::InvalidPropertyType)
                 }
             }
+            PropertyIdentifier::Description if self.description.is_some() => {
+                self.description = Some(expect_string(value)?);
+                Ok(())
+            }
+            PropertyIdentifier::Description => Err(ObjectError::UnknownProperty),
+            PropertyIdentifier::VendorName => {
+                self.vendor_name = expect_string(value)?;
+                Ok(())
+            }
+            PropertyIdentifier::ModelName => {
+                self.model_name = expect_string(value)?;
+                Ok(())
+            }
+            PropertyIdentifier::FirmwareRevision => {
+                self.firmware_revision = expect_string(value)?;
+                Ok(())
+            }
+            PropertyIdentifier::ApplicationSoftwareVersion => {
+                self.application_software_version = expect_string(value)?;
+                Ok(())
+            }
             _ => Err(ObjectError::PropertyNotWritable),
         }
     }
 
+    /// All but what describes the stack itself, or is kept by it.
     fn is_property_writable(&self, property: PropertyIdentifier) -> bool {
-        matches!(
-            property,
-            PropertyIdentifier::ObjectName
-                | PropertyIdentifier::ApduTimeout
-                | PropertyIdentifier::NumberOfApduRetries
-        )
+        match property {
+            PropertyIdentifier::Description => self.description.is_some(),
+            _ => matches!(
+                property,
+                PropertyIdentifier::ObjectName
+                    | PropertyIdentifier::ApduTimeout
+                    | PropertyIdentifier::NumberOfApduRetries
+                    | PropertyIdentifier::VendorName
+                    | PropertyIdentifier::ModelName
+                    | PropertyIdentifier::FirmwareRevision
+                    | PropertyIdentifier::ApplicationSoftwareVersion
+            ),
+        }
     }
 
     fn property_list(&self) -> Vec<PropertyIdentifier> {
